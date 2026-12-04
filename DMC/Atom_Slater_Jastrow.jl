@@ -1,8 +1,16 @@
+#
+# Atom Slater-Jastrow VMC and FN-DMC
+#
+# Threaded DMC code; uses OhMyThreads to avoid false sharing
+# RNG is built-in default RNG (TaskLocalRNG backed by Xoshiro256++)
+
 
 using Printf
 import Distributions: Normal
 using StaticArrays
 using Statistics
+using Random
+using OhMyThreads
 
 import LinearAlgebra: ⋅, dot
 # slightly faster norm 
@@ -21,37 +29,34 @@ using VMCstep
 using CSF
 
 # for testing purposes only:
-#using Random
 #Random.seed!(123456)
 
-
-
-possible_args=["atom","order","tau","basis_set","DMCaccuracygoal","VMConly","VMCaccuracygoal"]
+possible_args=["atom","order","tau","basis_set","DMCaccuracygoal","Therm","Block","Nw_target","VMConly","VMCaccuracygoal"]
 arg_dict = argparse(possible_args)
+getval(key,value) = get(arg_dict, key, value)  # shorten calls
 # use command line values or defaults
-atom = get(arg_dict, "atom", "")
-order_in = get(arg_dict, "order", 1) 
-τ_in = get(arg_dict, "tau", 0.001)
-DMCaccuracygoal_in = get(arg_dict, "VMCaccuracygoal", 0.0001)
-basis_set = get(arg_dict, "basis_set", "STO")
-VMConly_in =  get(arg_dict, "VMConly", false)
-VMCaccuracygoal_in = get(arg_dict, "VMCaccuracygoal", 0.001)
+const atom = getval("atom", "")
+const order = getval("order", 1)
+const Nw_target = getval("Nw_target", 500)
+const τ = getval("tau", 0.001)
+const DMCaccuracygoal = getval("VMCaccuracygoal", 0.0001)
+const basis_set = getval("basis_set", "STO")
+const VMConly =  getval("VMConly", false)
+const VMCaccuracygoal = getval("VMCaccuracygoal", 0.001)
+# thermalization and blocksize in units 1/a.u.
+const Therm = getval("Therm", 1.0)
+const Block = getval("Block", 0.5)
 
 
-const order::Int = order_in 
-const τ::Float64 = τ_in 
 
 const κ::Float64 = 10.0  # may need adjustment
-const accuracy_goal::Float64 = DMCaccuracygoal_in
+const Nwx::Int = VMConly ? Nw_target : 10*Nw_target
 
-const VMConly::Bool = VMConly_in
-const VMCaccuracygoal::Float64 = VMCaccuracygoal_in
-
-const Nw_target::Int = 500
-const Nwx::Int = VMConly ? Nw_target : 20000 
-
-const blocksize::Int = floor(Int64,1/(5*τ)) # just an approx
-
+# thermalization and blocksize in τ-steps
+const Ntherm = floor(Int64,Therm/τ) 
+const blocksize = floor(Int64,Block/τ)
+println("Therm $Therm 1/a.u. = $Ntherm MC steps")
+println("Block $Block 1/a.u. = $blocksize MC steps")
 
 
 if VMConly    
@@ -77,12 +82,14 @@ const Nup =atom_data.Nup
 const Ndo = atom_data.Ndo
 const Eexact = atom_data.Eexact
 
-
+# use default RNG
+rng = Random.default_rng()
+@show rng
 
 # cutoff to prevent uncontrolled branching near nodal boundaries
 # ZSGMA by Zen, Sorella, Gillan, Michaelides and Alfe, PRB 93, 241118 (2016) Eq. (5) and (6)
 # factor 0.2 is just a pick 
-const Ecut = 0.2*sqrt(N/τ) ::Float64
+const Ecut = 0.2*sqrt(N/τ) 
 
 jpara = parse_Jastrow_data(atom, basis_set)
 
@@ -134,10 +141,9 @@ end
 
 suffix_ = string(PROGRAM_FILE,"_",atom,"_order=",order,"_tau=",τ,"_basis_set=",basis_set)
 
-const suffix = suffix_ ::String
-const Efile = string("E.",suffix)
-const Eallfile = string("E.tmp.",suffix)
-rm(Eallfile,force=true)
+const suffix = suffix_
+const Efile = string("E.dmc.",suffix)
+rm(Efile,force=true)
 
 
 println("="^40)
@@ -288,7 +294,8 @@ end
 # If there's only one determinant, this simplifies to
 # (F_up(1)*D_up(1)*D_do(1) + F_do(1)*D_do(1)*D_up(1))/(D_up(1)D_do(1)) = F_up(1) + F_do(1).
 
-@inline function get_F!(R ::MMatrix{dim,N,Float64}, F ::MMatrix{dim,N,Float64} ; UNR=true)
+
+@inline function drift!(R ::MMatrix{dim,N,Float64}, F ::MMatrix{dim,N,Float64})
     F .= 0.0
     DDsum = 0.0
     for (i,aos) in enumerate(lc.orbitals)
@@ -301,17 +308,14 @@ end
     end
     F ./= DDsum  
     F .+= F_J(R, jpara, s)
-    #
-    if UNR
-        UNR_scaling!(F)
-    end
-    #
+    return nothing
 end
+    
 
-# wrapper for drift testing *without* UNR_scaling
+# wrapper for drift testing
 function F_wrapper(R ::MMatrix{dim,N,Float64})
     F = @MMatrix zeros(dim,N)
-    get_F!(R, F; UNR=false)
+    drift!(R, F)
     return F
 end
 
@@ -330,80 +334,63 @@ end
 end
 
 
-
+# Asymmetric in x'<->x parts
+# ln G = -(x'-x-DτF(x))^2/(4Dτ) = -(x'-x)^2/(4Dτ) +(x'-x)F/2 - Dτ F^2/4
+# ln G_asym = (x'-x)F - Dτ F^2/4
 @inline function lnG(xp ::MMatrix{dim,N,Float64}, x ::MMatrix{dim,N,Float64}, F ::MMatrix{dim,N,Float64})         
-    # only parts not symmetric in x'<->x
-    # G(x'<-x,τ) = exp(-(x'-x-dτF(x))^2/(4Dτ)
-    #     
-    get_F!(x, F)
-    # re-use F
-    @. F = xp - x - D*τ*F
-    lnG = -sum(F.^2)/(4*D*τ) 
+    drift!(x, F)
+    dot_dF = 0.0
+    F2 = 0.0
+
+    @inbounds for i in 1:N
+        for j in 1:dim
+            fij = F[j,i]
+            dot_dF = muladd(xp[j,i]-x[j,i], fij, dot_dF)
+            F2 = muladd(fij, fij, F2)
+        end
+    end
+    return 0.5*dot_dF - 0.25*D*τ*F2
 end
 
 
-# walker update
+
 @inline function diffusion_drift_step!(x ::MMatrix{dim,N,Float64},
                                        F ::MMatrix{dim,N,Float64},
                                        y ::MMatrix{dim,N,Float64},
-                                       z ::MMatrix{dim,N,Float64})
+                                       z ::MMatrix{dim,N,Float64},
+                                       η ::MMatrix{dim,N,Float64})
     #
     # help arrays y and z
     #
     if order==1
         # diffusion(τ)+drift(τ)
-        η = reshape(rand(Normal(0,1),dim*N),(dim,N))
-        get_F!(x, F)
+        randn!(η)
+        drift!(x, F)
+        UNR_scaling!(F)
         @. x += sqrt(2*D*τ)*η + D*τ*F 
         
     elseif order==2
-        # dangerous! diffusion may have taken near nodal surface
+        # dangerous! diffusion may have taken a walker near nodal surface
         # UNR scaling can't save if F = ***/0.0  
         
         # diffusion(τ/2)+drift(τ)+diffusion(τ/2)
         #
         # step 1)
-        η = reshape(rand(Normal(0,1),dim*N),(dim,N))        
+        randn!(η)
         @. y = x + sqrt(D*τ)*η
-        get_F!(y, F, UNR=true)  
+        drift!(y, F)
+        UNR_scaling!(F)
         # step 2)
         @. z = y + D*τ/2*F
-        get_F!(z, F, UNR=true)
+        drift!(z, F)
+        UNR_scaling!(F)
         # step 3)
-        η = reshape(rand(Normal(0,1),dim*N),(dim,N))
-        @. x = y + D*τ*F + sqrt(D*τ)*η
-        
-        #
-        #= *** check validity ***
-        # drift(τ/2)+diffusion(τ)+drift(τ/2)
-        #
-        # Drift(τ/2) 2nd order accurately:
-        get_F!(x, F, UNR=true)
-        @. y = x + D*τ/4*F
-        get_F!(y, F, UNR=true)
-        @. z = x + D*τ/2*F
-        # diffusion(τ):
-        η = reshape(rand(Normal(0,1),dim*N),(dim,N))
-        @. x = z + sqrt(2*D*τ)*η
-        # Drift(τ/2) 2nd order accurately:
-        get_F!(x, F, UNR=true)
-        @. y = x + D*τ/4*F
-        get_F!(y, F, UNR=true)
-        @. x += D*τ/2*F
-        =#
-    elseif order==3
-        dt = 2*D*τ
-        eta = reshape(rand(Normal(0,1),dim*N),(dim,N))
-        @. x = x + sqrt(dt/2)*eta
-        get_F!(x, F)
-        @. y = x + dt/2*F/2
-        get_F!(y, F)
-        eta = reshape(rand(Normal(0,1),dim*N),(dim,N)) 
-        @. x += dt*F2/2 + sqrt(dt/2)*eta
+        randn!(η)
+        @. x = y + D*τ*F + sqrt(D*τ)*η       
     end
 end
 
-function run_VMC!(walker ::Vector{Walker}, vmc_params ::VMC_Params, Eallfile ::String) ::Float64   
+function run_VMC!(walker ::Vector{Walker}, vmc_params ::VMC_Params) ::Float64   
     Nw = length(walker)
     println("thermalizing $Nw walkers using VMC")
     @inbounds for iw in 1:Nw
@@ -425,13 +412,10 @@ function run_VMC!(walker ::Vector{Walker}, vmc_params ::VMC_Params, Eallfile ::S
     Tstat = init_stat(1, 10)
     Vstat = init_stat(1, 10)
     TVstat = init_stat(1, 10)
-    E_ave = 0.0
-    T_ave = 0.0
-    V_ave = 0.0
     while true
-        E_ave *= 0.0 # make sure we use the same E_ave as outside
-        T_ave *= 0.0
-        V_ave *= 0.0
+        E_ave = 0.0 
+        T_ave = 0.0
+        V_ave = 0.0
         @inbounds for iw in 1:Nw
             R = walker[iw].R
             vmc_step!(R, vmc_params, φ_T)
@@ -441,9 +425,6 @@ function run_VMC!(walker ::Vector{Walker}, vmc_params ::VMC_Params, Eallfile ::S
             E_ave += E
             T_ave += T
             V_ave += V
-        end
-        open(Eallfile,"a") do f
-            println(f,E_ave/Nw," ",T_ave/Nw," ",V_ave/Nw)
         end
         add_sample!(Estat, E_ave/Nw)
         add_sample!(Tstat, T_ave/Nw)
@@ -490,19 +471,6 @@ end
 
 function main()
     #
-    # Main program 
-    #
-   
-
-    # ------------------
-    # preallocate arrays
-    # drift
-    F = @MMatrix zeros(dim,N)
-    # help arrays
-    help1 = @MMatrix zeros(dim,N)
-    help2 = @MMatrix zeros(dim,N)
-    
-    #
     # -----------------
     # Checks
     
@@ -543,8 +511,7 @@ function main()
     # VMC
     #
     vmc_params = VMC_Params(0, 0, 3.)
-    @time E_ave = run_VMC!(walker[1:Nw], vmc_params, Eallfile)
-    #exit() # stop after VMC
+    @time E_ave = run_VMC!(walker[1:Nw], vmc_params)
     #
     # DMC
     #
@@ -553,97 +520,119 @@ function main()
 
     alives = Set(1:Nw)
 
-    Ntherm = floor(Int64,2.0/τ) 
+
     idmc = -Ntherm
     nE = 1
     
-    copies = @MVector zeros(Int64,Nwx)
-    Ntry = 0 ::Int64
-    Nacc = 0 ::Int64
+    copies = zeros(Int, Nwx)
+    Ntry = 0
+    Nacc = 0
    
     
     # init E measurement
     Estat = init_stat(1, blocksize)
     ETstat = init_stat(1, blocksize)
-
+    ELstat = init_stat(1, blocksize)
+    
+   
+    
     while true
         #
         # take a DMC step in each walker
         #
+        # counter for clipped E_Ls
+        nclipped = 0
+        if idmc==0; t0 = time(); end
         
-        @inbounds for iw in alives
-            ELold = walker[iw].E
-            Rnew = walker[iw].R # alias
-            Rold  = copy(Rnew) # copy
-            φTold = walker[iw].Ψ
-            #
-            diffusion_drift_step!(Rnew, F, help1, help2)
-            #
-            Ntry +=1
-            accept = true
-            
-            # check we are still in the same nodal cell
+        Ebest = E_ave / nE
 
-            φTnew = φ_T(Rnew)            
-            if φTnew < 0
-                # reject the move
-                accept = false
-                # kill walker and skip the rest (not recommended)
-                #copies[iw] = 0
-                #continue
-            end
-           
-           
-            if accept             
-                if order==1
-                    # Metropolis-Hastings Detailed Balance          
-                    Wnew = lnG(Rold, Rnew, F) + 2*log(φTnew) # lnG(new->old) + ln(ϕ_T^2(new))
-                    Wold = lnG(Rnew, Rold, F) + 2*log(φTold) # lnG(old->new) + ln(ϕ_T^2(old))
-                    if walker[iw].age > 50.0
-                        Wnew += (walker[iw].age-50.0)*0.095 # avoid persistent walkers
-                    end
-                    accept = metro(Wold,Wnew) # takes log weights
+        dNtry, dNacc, dnclipped = let ET = ET, walker = walker, Ebest = Ebest, params = params
+            @tasks for iw in collect(alives)
+                @set reducer = (a, b) -> (a[1] + b[1], a[2] + b[2], a[3] + b[3])
+                
+                # Allocate task-local scratchpads once per task (zero false sharing)
+                @local begin
+                    F     = MMatrix{dim, N, Float64}(undef)
+                    η     = MMatrix{dim, N, Float64}(undef)
+                    Rold  = MMatrix{dim, N, Float64}(undef)
+                    help1 = MMatrix{dim, N, Float64}(undef)
+                    help2 = MMatrix{dim, N, Float64}(undef)
                 end
-            end           
-            
-            
-            if accept
-                Nacc +=1
-                ELnew, _, _ = EL(Rnew, params)    
-                walker[iw].E = ELnew
-                walker[iw].Ψ = φTnew
-                walker[iw].age = 0.0
-            else
-                ELnew = ELold
-                Rnew .= Rold
-                walker[iw].age += 1.0
+                
+                ELold = walker[iw].E
+                Rnew  = walker[iw].R
+                Rold .= Rnew
+                φTold = walker[iw].Ψ
+                
+                diffusion_drift_step!(Rnew, F, help1, help2, η)
+                
+                local_try = 1
+                local_acc = 0
+                local_clip = 0
+                accept = true
+                
+                # Check if we are still in the positive nodal cell
+                φTnew = φ_T(Rnew)
+                if !(isfinite(φTnew) && φTnew > 0.0)
+                    accept = false
+                end
+                
+                if accept && order == 1
+                    # Metropolis-Hastings Detailed Balance
+                    Wnew = lnG(Rold, Rnew, F) + 2 * log(φTnew)
+                    Wold = lnG(Rnew, Rold, F) + 2 * log(φTold)
+                    accept = Wnew > Wold || rand() < exp(Wnew - Wold)
+                end
+                
+                if accept
+                    local_acc = 1
+                    ELnew, _, _ = EL(Rnew, params)
+                    walker[iw].E   = ELnew
+                    walker[iw].Ψ   = φTnew
+                    walker[iw].age = 0.0
+                else
+                    ELnew = ELold
+                    Rnew .= Rold
+                    walker[iw].age += 1.0
+                end
+                
+                Emid = (ELnew + ELold) / 2
+                ΔE   = Emid - Ebest
+                local_clip = Int(abs(ΔE) > Ecut)
+                # Remedy for singular EL near nodal surface
+                Sbar   = ET - Ebest - clamp(ΔE, -Ecut, Ecut)
+                weight = exp(τ * Sbar)
+                copies[iw] = floor(Int64, weight + rand())
+                
+                # Return this iteration's counter increments to the reducer
+                (local_try, local_acc, local_clip)
             end
-            Ebest = E_ave/nE
-            Emid = (ELnew+ELold)/2
-            # Remedy for singular EL near nodal surface
-            Sbar = ET - (Ebest + sign(Emid-Ebest)*min(Ecut, abs(Emid-Ebest)))
-            weight = exp(τ*Sbar)
-            # basic branching weights that become poor near nodal surface:
-            #weight  = exp(-τ*(0.5*(ELold+ELnew)-ET)) 
-            #weight  = exp(-τ*(ELold-ET)) 
-
-            copies[iw]  = floor(Int64,weight + rand())
-        end
+        end # let
+        # Update once after the parallel loop
+        Ntry += dNtry
+        Nacc += dNacc
+        nclipped += dnclipped
+       
         # Branching        
         branch!(walker, copies, alives)
         
         # collect energy from walkers
-        # note: do this *after* drift, diffusion and branching !
         Nw = length(alives)
         E   = 0.0  
         max_age = 0.0
         @inbounds for iw in alives
             max_age = max(max_age, walker[iw].age)
-            E += walker[iw].E
+            Ei = walker[iw].E
+            E += Ei
+            if idmc > 0
+                add_sample!(ELstat, Ei)
+            end
         end
+
         if max_age>50.0
             @warn "A walker age exceeds 50.0, possibly stuck"
-            @show max_age
+            ages = [walker[iw].age for iw in alives]
+            @show max_age, count(>(50.0), ages)
         end
         E_ave += E/Nw
         nE += 1
@@ -652,9 +641,6 @@ function main()
         
         # update trial energy
         ET = E_ave/nE + κ*log(Nw_target/Nw)
-
-        #E_ave += ET
-        #nE += 1
         
         # add new energy data
         if idmc>=0
@@ -664,44 +650,51 @@ function main()
         
 
         if idmc<0
-            @printf("DMC %10d  τ = %.5e <E> = %.10f E = %.10f ET = %.10f <E>_exact = %.10f  %6d Walkers  acceptance = %.5f \n",
-                    idmc, τ, E_ave/nE, E/Nw, ET, Eexact, Nw, 100.0*Nacc/Ntry)
+            @printf("DMC therm %10d  τ = %.3e <E> = %.10f E = %.10f ET = %.10f <E>_exact = %.5f  %6d Walkers  acceptance %.3f \
+              clipped %d max_age %.2f\n",
+                    idmc, τ, E_ave/nE, E/Nw, ET, Eexact, Nw, 100.0*Nacc/Ntry, nclipped, max_age)
+        elseif idmc==1
+            # estimate block time
+            eta = blocksize*(time() - t0)
+            if eta>60.0
+                eta = round(eta/60.0, digits=1)
+                println("Estimated time per block $eta min")
+            else
+                eta = round(eta, digits=1)
+                println("Estimated time per block $eta s")
+            end
         end
         
-        open(Eallfile,"a") do f
-            println(f,E/Nw," ",E_ave/nE," " ,ET," ",Nw)
-        end
+        
         # block data
         # ==========
         # screen and file output
         if Estat.finished            
-            Eb_ave, Eb_std, E_inputvar2, Nb = get_stats(Estat)
-            ETb_ave, ETb_std, E_inputvar2, Nb_ = get_stats(ETstat)
+            Eb_ave, Eb_std, E_inputvar2, Nb, Eb_lastblock = get_stats(Estat)
+            ETb_ave, ETb_std, E_inputvar2, _, ET_lastblock = get_stats(ETstat)
+            EL_ave, EL_err, EL_inputvar2, _ , EL_lastblock = get_stats(ELstat)
+            σEL = sqrt(EL_inputvar2)
 
-            @printf("DMC %10d τ = %.5e  <E> = %.10f +/- %.10f <ET> = %.10f +/- %.10f E = %.10f ET = %.10f <E>_exact = %.10f \
-                %6d Walkers \n", idmc, τ, Eb_ave, Eb_std, ETb_ave, ETb_std, E/Nw,  ET, Eexact, Nw)
-            
+            @printf("DMC Block %d <E> = %.10f +/- %.10f <ET> = %.10f +/- %.10f E = %.10f ET = %.10f <E>_exact = %.5f \
+                %6d Walkers \n", Nb, Eb_ave, Eb_std, ETb_ave, ETb_std, E/Nw,  ET, Eexact, Nw)
+
             open(Efile,"a") do f
-                println(f,τ," ",Eb_ave," ",Eb_std," ",Eexact," ",Nw)
+                println(f,τ," ",Eb_ave," ",Eb_std," ",ETb_ave," ",ETb_std," ",Eexact," ",Nw," ",idmc*τ," ", σEL,
+                        " ",Eb_lastblock," ",ET_lastblock," ",EL_lastblock )
             end
-            
-            if Nb>10 && Eb_std < accuracy_goal
-                println("reached accuracy goal $accuracy_goal")
+                        
+            if Nb>10 && Eb_std < DMCaccuracygoal
+                println("reached accuracy goal $DMCaccuracygoal")
                 println("result: τ  <E>  error")
                 @printf("%g ",τ)
-                open(Efile,"a") do f
-                    println(f,τ," ",Eb_ave," ",Eb_std," ",Eexact)
-                end
                 output_MCresult(Eb_ave, Eb_std)
                 break
             end
-            GC.gc() # manual carbage collection
         end
         
         # 
         if idmc==0            
             println("THERMALIZATION ENDS")
-            #Estat = init_stat(1, blocksize) # only needed if measuring during thermalization
             E_ave = E_ave/nE
             nE = 1
         end
