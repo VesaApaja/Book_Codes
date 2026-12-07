@@ -428,7 +428,7 @@ end
 # ====================
 
 
-function branch!(walker ::Vector{Walker}, copies ::MVector, alives ::Set{Int64})
+function branch!(walker ::Vector{Walker}, copies ::AbstractVector{<:Integer}, alives ::Set{Int64})
     Nwx = length(walker)
     # list initially dead walkers that can we can branch to
     deads = findall(iw -> iw ∉ alives, 1:Nwx)
