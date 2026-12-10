@@ -140,11 +140,11 @@ suffix_ = string(PROGRAM_FILE,"_",atom,"_order=",order,"_tau=",τ,"_basis_set=",
 
 const suffix = suffix_
 if VMConly
-    const Efile = string("E.vmc.",suffix)
+    const Efile =""
 else
     const Efile = string("E.dmc.",suffix)
+    rm(Efile,force=true)
 end
-rm(Efile,force=true)
 
 
 println("="^40)
