@@ -139,7 +139,11 @@ end
 suffix_ = string(PROGRAM_FILE,"_",atom,"_order=",order,"_tau=",τ,"_basis_set=",basis_set)
 
 const suffix = suffix_
-const Efile = string("E.dmc.",suffix)
+if VMConly
+    const Efile = string("E.vmc.",suffix)
+else
+    const Efile = string("E.dmc.",suffix)
+end
 rm(Efile,force=true)
 
 
