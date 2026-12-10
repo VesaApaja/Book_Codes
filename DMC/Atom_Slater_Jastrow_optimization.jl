@@ -13,12 +13,12 @@
 using Printf
 using StaticArrays
 using Statistics
-using ForwardDiff: gradient as ADgrad 
+using ForwardDiff: gradient as ADgrad
+using OhMyThreads
+using StaticArrays
+using Random
 # dot product:
-using LinearAlgebra: ⋅ , dot 
-
-# slightly faster (?) norm 
-@inline norm(x) = sqrt(sum(abs2,x))
+using LinearAlgebra: ⋅ , dot, norm 
 
 # local modules:
 push!(LOAD_PATH,".")
@@ -562,33 +562,63 @@ function save_parameters(outfile::String, wf_params::WfParams)
 end
 
 
-function thermalize(walker ::Vector{Walker}, nsteps ::Int64, vmc_params ::VMC_Params)
-    # thermalize
-    EL_ave = 0.0
-    EL2_ave = 0.0
-  
+# threaded 
+function thermalize(walker::Vector{Walker}, nsteps::Int, vmc_params::VMC_Params,
+                    wfpar = wf_params; ntasks = Threads.nthreads()
+                    )
     Nw = length(walker)
-    @inbounds for iw in 1:Nw 
-        w = walker[iw]
-        @inbounds for i in 1:nsteps
-            # make sure walkers have Ψ set, or LinearOptimization fails
-            w.Ψ = vmc_step!(w.R, vmc_params, (x->φ_T(x, wf_params)))
-            if i%10 == 0
-                adjust_step!(vmc_params)
-            end
-        end
-        # make sure walkers have E set
-        E = EL(w.R, wf_params)
-        w.E = E
-        EL_ave += E            
-        EL2_ave += E^2   
-    end        
-    EL_ave /= Nw
-    EL2_ave /= Nw
-    EL_sigma = sqrt(abs(EL2_ave - EL_ave^2))
 
-    return walker, EL_ave, EL_sigma 
+    @assert Nw > 0
+    @assert nsteps > 0
+
+    ntasks = min(ntasks, Nw)
+
+    Ψ = R -> φ_T(R, wfpar)
+
+    # number of sweeps between step-length adjustments.
+    adj_period = 10
+    
+    # Thermalize walkers in parallel
+    for istart in 1:adj_period:nsteps
+        nsweeps = min(adj_period, nsteps - istart + 1)
+        # fixed step in parallel region
+        step = vmc_params.step
+        ntry, nacc = tmapreduce((a, b) -> (a[1] + b[1], a[2] + b[2]), # reduce for tuple
+                                walker;
+                                ntasks = ntasks,
+                                scheduler = :dynamic,
+                                init = (0, 0) ) do w            
+            rng = Random.default_rng()
+            ntry_sweep = 0
+            nacc_sweep = 0
+            for i in 1:nsweeps
+                ΨR, ntry_, nacc_ = vmc_step!(w.R, step, Ψ, rng) # threadsafe 
+                w.Ψ = ΨR
+                ntry_sweep += ntry_
+                nacc_sweep += nacc_
+            end            
+            return ntry_sweep, nacc_sweep
+        end
+        # adjust step after parallel sweep
+        vmc_params.Naccept += nacc
+        vmc_params.Ntry += ntry 
+        if nsweeps == adj_period
+            adjust_step!(vmc_params)
+        end
+    end
+
+    # Evaluate final local energies in parallel
+    Esums = tmapreduce( +, walker; ntasks = ntasks, scheduler = :dynamic, init = SVector(0.0, 0.0)) do w
+        E = EL(w.R, wfpar)
+        w.E = E        
+        return SVector(E, E^2)
+    end   
+    EL_ave  = Esums[1] / Nw
+    EL2_ave = Esums[2] / Nw
+    EL_sigma = sqrt(max(0.0, EL2_ave - EL_ave^2))
+    return walker, EL_ave, EL_sigma
 end
+
 
 function solve_Δα_wf_params!(walker ::Vector{Walker},
                              Ψ_is ::Matrix{Float64},
@@ -672,41 +702,46 @@ function find_a_opt(a_opts, E_opts)
     return aa[2] * exp(xmin)
 end
 
-function run_VMC!(walker ::Vector{Walker}, vmc_params ::VMC_Params) ::Tuple{Float64, Float64}
+
+# threaded 
+function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
+                 wfpar = wf_params; ntasks = Threads.nthreads() )
+    
     Nw = length(walker)
-    println("thermalizing $Nw walkers using VMC")
-    @inbounds for iw in 1:Nw
-        R = walker[iw].R
-        @inbounds for i in 1:100
-            vmc_step!(R, vmc_params, φ_T)
-            if i%10 == 0
-                adjust_step!(vmc_params)
-            end
-        end
-    end
-    println("VMC       step = $(vmc_params.step)")
-    println("VMC acceptance = $(vmc_params.Naccept*100.0/vmc_params.Ntry)")
 
-    #
-    # VMC
-    #
-    Estat = init_stat(1, 10)
+    @assert Nw > 0
+
+    ntasks = min(ntasks, Nw)
+
+    Ψ = R -> φ_T(R, wfpar)
+
+    nsteps = 100
+    thermalize(walker, nsteps, vmc_params)
+
+    println("VMC step = $(vmc_params.step) acceptance = $(vmc_params.Naccept*100.0/vmc_params.Ntry)")
+    # parallel VMC
+    step = vmc_params.step
+    blocksize = 1000
+    Estat = init_stat(1, blocksize)
     while true
-        E_ave = 0.0 
-        @inbounds for iw in 1:Nw 
-            R = walker[iw].R
-            vmc_step!(R, vmc_params, φ_T)
-            E = EL(R, wf_params) 
-            E_ave += E            
+        E_ave = 0.0
+        @tasks for iw in eachindex(walker)
+            @set ntasks = ntasks
+            @local rng = Random.default_rng()
+            vmc_step!(walker[iw].R, step, Ψ, rng)
         end
+        Esums = tmapreduce( +, walker; ntasks = ntasks, scheduler = :dynamic, init = 0.0) do w
+            E = EL(w.R, wfpar)
+            w.E = E        
+            return E
+        end   
+        E_ave  = Esums[1] / Nw
+        add_sample!(Estat, E_ave)
 
-        add_sample!(Estat, E_ave/Nw)
-        adjust_step!(vmc_params)
         if Estat.finished            
             Eb_ave, Eb_std, E_inputvar2, Nb = get_stats(Estat)            
             @printf("VMC <E> = %.10f +/- %.10f \n", Eb_ave, Eb_std)
-            # exit VMC
-            if (Eb_std<0.001 && Nb>5) || Nb==20
+            if (Eb_std<0.001 && Nb>5) || Nb == 20
                 output_MCresult(Eb_ave, Eb_std)
                 open(VMCfile,"a") do f
                     @printf(f,"%.10f  %.10f \n", Eb_ave, Eb_std)
@@ -715,9 +750,7 @@ function run_VMC!(walker ::Vector{Walker}, vmc_params ::VMC_Params) ::Tuple{Floa
                     output_MCresult(f, Eb_ave, Eb_std)
                 end
                 return Eb_ave, Eb_std
-            end
-            
-            
+            end            
         end        
     end
 end
@@ -729,16 +762,12 @@ function main()
     # 
     vmc_params = VMC_Params(0,0,2.0)
 
-    
-    init_this(Nw,Nwx) = init_walkers(Nw, Nwx, dim, N; φ_T=φ_T, scale=2.5) 
-    vmc_step_this!(R) = vmc_step!(R, vmc_params, φ_T)
-
-
     # -----------------
     # Check EL 
     Nw = 5
+    Nwx = 5
     print_params(wf_params,"wf_params")
-    walker = init_this(Nw,Nw)
+    walker = init_walkers(Nw, Nwx, dim, N; φ_T=φ_T, scale=2.5) 
     (walker, _, _) = thermalize(walker, 500, vmc_params)
 
     println("Checking numerically EL against φ_T")
@@ -784,8 +813,6 @@ function main()
     Nw = 1000 # very small set to begin with, tweak if necessary
     
     while true
-        
-        
         Ψ_is  = zeros(npara, Nw)
         EL_is = zeros(npara, Nw)
         ELs   = zeros(Nw)
