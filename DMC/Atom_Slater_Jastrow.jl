@@ -36,7 +36,7 @@ const atom = getval("atom", "")
 const order = getval("order", 1)
 const Nw_target = getval("Nw_target", 500)
 const τ = getval("tau", 0.001)
-const DMCaccuracygoal = getval("VMCaccuracygoal", 0.0001)
+const DMCaccuracygoal = getval("DMCaccuracygoal", 0.0001)
 const basis_set = getval("basis_set", "STO")
 const VMConly =  getval("VMConly", false)
 const VMCaccuracygoal = getval("VMCaccuracygoal", 0.001)
@@ -136,16 +136,17 @@ end
 @show lc_dos
 
 
-suffix_ = string(PROGRAM_FILE,"_",atom,"_order=",order,"_tau=",τ,"_basis_set=",basis_set)
 
-const suffix = suffix_
+
+
 if VMConly
-    const Efile =""
+    const suffix = string(PROGRAM_FILE,"_",atom,"_basis_set=",basis_set)
+    const Efile = string("E.vmc.",suffix)
 else
+    const suffix = string(PROGRAM_FILE,"_",atom,"_order=",order,"_tau=",τ,"_basis_set=",basis_set)
     const Efile = string("E.dmc.",suffix)
-    rm(Efile,force=true)
 end
-
+rm(Efile,force=true)
 
 println("="^40)
 @show suffix 
@@ -358,9 +359,9 @@ end
 
 # threaded 
 function thermalize!(walker::Vector{Walker}, nsteps::Int, vmc_params::VMC_Params,
-                    wfpar = params; ntasks = Threads.nthreads() )
+                    wfpar = params; ntasks = Threads.nthreads(), adjust = true)
     Nw = length(walker)
-
+    
     @assert Nw > 0
     @assert nsteps > 0
 
@@ -370,7 +371,6 @@ function thermalize!(walker::Vector{Walker}, nsteps::Int, vmc_params::VMC_Params
 
     # number of sweeps between step-length adjustments.
     adj_period = 5
-    
     # Thermalize walkers in parallel
     for istart in 1:adj_period:nsteps
         nsweeps = min(adj_period, nsteps - istart + 1)
@@ -391,23 +391,48 @@ function thermalize!(walker::Vector{Walker}, nsteps::Int, vmc_params::VMC_Params
                 nacc_sweep += nacc_
             end            
             return ntry_sweep, nacc_sweep
-        end
-        # adjust step after parallel sweep
-        vmc_params.Naccept += nacc
-        vmc_params.Ntry += ntry 
-        if nsweeps == adj_period
-            adjust_step!(vmc_params)
-        end
+       end
+        if adjust
+           # adjust step after parallel sweep
+           vmc_params.Naccept += nacc
+           vmc_params.Ntry += ntry 
+           if nsweeps == adj_period
+               adjust_step!(vmc_params, ntry , nacc) # short interval acceptance
+           end
+       end
     end    
     return nothing
 end
 
+# Threaded, for DMC only
+# Ψmin avoids stuck walkers in DMC (and would ruin VMC)
+function generate_walkers!(walker, step; ntasks = Threads.nthreads(), Ψmin = 1.e-3, wfpar = params)
+    Nw = length(walker)
+    ntasks = min(ntasks, Nw)
+    Ψ = R -> φ_T(R, wfpar)
 
+    @tasks for iw in eachindex(walker)
+        @set ntasks = ntasks
+        @local rng = Random.default_rng()
+        
+        w = walker[iw]
+        while abs(w.Ψ) < Ψmin
+            w.Ψ,_,_ = vmc_step!(w.R, step, Ψ, rng)
+        end
+    end
+    Esum = tmapreduce( +, walker; ntasks = ntasks, scheduler = :dynamic, init = 0.0) do w
+        E, _, _ = EL(w.R, wfpar)
+        w.E = E
+        return E
+    end   
+    E_ave = Esum / Nw
+    return E_ave
+end
 
 # threaded 
 function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
                  wfpar = params; ntasks = Threads.nthreads() )
-    
+       
     Nw = length(walker)
 
     @assert Nw > 0
@@ -415,9 +440,12 @@ function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
     ntasks = min(ntasks, Nw)
 
     Ψ = R -> φ_T(R, wfpar)
-
+    
     nsteps = 100
+    @info "thermalizing $nsteps steps with step adjustment"
     thermalize!(walker, nsteps, vmc_params)
+    @info "thermalizing $nsteps steps without step adjustment"
+    thermalize!(walker, nsteps, vmc_params; adjust=false)
 
     println("VMC step = $(vmc_params.step) acceptance = $(vmc_params.Naccept*100.0/vmc_params.Ntry)")
     # parallel VMC
@@ -431,11 +459,8 @@ function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
         @tasks for iw in eachindex(walker)
             @set ntasks = ntasks
             @local rng = Random.default_rng()
-            while true
-                walker[iw].Ψ,_,_ = vmc_step!(walker[iw].R, step, Ψ, rng)
-                walker[iw].Ψ>1.e-3 && break # avoid frozen walkers in DMC
-            end                    
-        end
+            walker[iw].Ψ,_,_ = vmc_step!(walker[iw].R, step, Ψ, rng)
+        end        
         Esums = tmapreduce( +, walker; ntasks = ntasks, scheduler = :dynamic, init = SVector(0.0,0.0,0.0) ) do w
             E, T, V = EL(w.R, wfpar)
             w.E = E
@@ -447,16 +472,20 @@ function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
         add_sample!(Estat, E_ave)
         add_sample!(Tstat, T_ave)
         add_sample!(Vstat, V_ave)
-        add_sample!(TVstat, -2*T_ave/V_ave)
+        add_sample!(TVstat, -2*T_ave/V_ave)        
         if Estat.finished            
-            Eb_ave, Eb_std, E_inputvar2, Nb = get_stats(Estat)
-            Tb_ave, Tb_std, _ , _ = get_stats(Tstat)
-            Vb_ave, Vb_std, _, _  = get_stats(Vstat)
-            TVb_ave, TVb_std, _, _  = get_stats(TVstat)
+            Eb_ave, Eb_std, E_inputvar2, Nb, Eb_lastblock = get_stats(Estat)
+            Tb_ave, Tb_std, _ , _, _ = get_stats(Tstat)
+            Vb_ave, Vb_std, _, _, _  = get_stats(Vstat)
+            TVb_ave, TVb_std, _, _, _  = get_stats(TVstat)
             @printf("VMC <E> = %.10f ± %.10f  <T> = %.10f ± %.10f  <V> = %.10f ± %.10f  -2<T>/<V> =  %.10f ± %.10f \n",
                     Eb_ave, Eb_std, Tb_ave, Tb_std, Vb_ave, Vb_std, TVb_ave, TVb_std)
             # long VMC only (no DMC)
             if VMConly
+                # blocked data to file for post
+                open(Efile, "a") do f
+                    println(f, Eb_lastblock)
+                end
                 if (Eb_std<VMCaccuracygoal && Nb>5)
                     println()
                     output_MCresult(Eb_ave, Eb_std)
@@ -465,7 +494,7 @@ function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
                     datafile = string("atom_data/"*atom*"_"*basis_set)
                     @info "appending VMC energy data to atom data file $datafile"
                     open(datafile,"a") do f
-                        @printf(f, "# VMC <E> = %.10f ± %.10f  <T> = %.10f ± %.10f  <V> = %.10f ± %.10f  -2<T>/<V> =  %.10f ± %.10f \n",
+                        @printf(f, "# VMC <E> = %.10f ± %.10f  <T> = %.10f ± %.10f  <V> = %.10f ± %.10f  -2<T>/<V> =  %.10f ± %.10f\n",
                                 Eb_ave, Eb_std, Tb_ave, Tb_std, Vb_ave, Vb_std, TVb_ave, TVb_std)
                     end
                     println("VMC done. Exiting")
@@ -479,7 +508,7 @@ function run_VMC!(walker::Vector{Walker}, vmc_params::VMC_Params,
                     output_MCresult(Tb_ave, Tb_std)
                     output_MCresult(Vb_ave, Vb_std)
                     println("VMC done, continuing to DMC")
-                    return Eb_ave
+                    return nothing
                 end
             end            
         end        
@@ -525,20 +554,16 @@ function main()
     #
     # VMC
     #
-    vmc_params = VMC_Params(0, 0, 3.)
-    @time E_ave = run_VMC!(walker[1:Nw], vmc_params)
+    vmc_params = VMC_Params(0, 0, 1.)
+    run_VMC!(walker[1:Nw], vmc_params)
 
-    minΨ = 1e6
-    maxΨ = -1e6
-    for iw in 1:Nw
-        minΨ = min(minΨ,walker[iw].Ψ)
-        maxΨ = max(maxΨ,walker[iw].Ψ)
-    end
-    println("minimum Ψ = $minΨ  maximum Ψ = $maxΨ")
+    
     #
     # DMC
     #
+    E_ave = generate_walkers!(walker[1:Nw], vmc_params.step)
     ET = E_ave # trial energy, to be updated
+    
     println("ET = $ET")
 
     alives = Set(1:Nw)
