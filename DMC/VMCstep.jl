@@ -40,7 +40,7 @@ function vmc_step!(R::MMatrix{dim, N, Float64}, params ::VMC_Params, Ψ) where {
         accept = false        
         params.Ntry +=1
         if Ψ_new<0.0
-            # fermi nodal cell change, and shoudn't happen for boson ground state either
+            # fermi nodal cell change
             accept = false
         else        
             accept = ratio >= 1.0 || ratio > rand() 
@@ -210,11 +210,26 @@ function adjust_step!(params ::VMC_Params)
     if acceptance>60.0
         params.step *= 1.1
     end
-    params.step = max(minstep,params.step)
-    params.step = min(maxstep,params.step)
+    params.step = clamp(params.step, minstep, maxstep)
     if params.step == maxstep
         println("BAD Error: step is maxstep ",maxstep)
-        @show(acceptance)
+        @show acceptance
+        exit()
+    end
+end
+# same, but use just short interval acceptance
+function adjust_step!(params ::VMC_Params, ntry::Int, nacc::Int)
+    acceptance = nacc*100.0/ntry
+    if acceptance<50.0
+        params.step *= 0.9
+    end
+    if acceptance>60.0
+        params.step *= 1.1
+    end
+    params.step = clamp(params.step, minstep, maxstep)
+    if params.step == maxstep
+        println("BAD Error: step is maxstep ",maxstep)
+        @show acceptance
         exit()
     end
 end
